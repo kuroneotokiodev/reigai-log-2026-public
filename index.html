@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>例外ログ2026 — 現場メモが証跡になる</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --high:#f87171; --mid:#fbbf24; --low:#34d399; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Hiragino Sans",sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:20px 24px 8px; }
+  h1 { margin:0; font-size:24px; }
+  .tagline { color:var(--muted); margin-top:4px; font-size:14px; }
+  main { display:grid; grid-template-columns:1fr 1fr; gap:16px; padding:16px 24px 24px; }
+  @media (max-width:800px){ main{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border-radius:12px; padding:16px; }
+  textarea { width:100%; min-height:110px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--text); padding:10px; font-size:15px; }
+  button { background:var(--accent); color:#082f49; border:0; border-radius:8px; padding:10px 18px; font-size:15px; font-weight:700; cursor:pointer; }
+  button.secondary { background:#334155; color:var(--text); font-weight:400; padding:6px 12px; font-size:13px; margin:0 6px 6px 0; }
+  .samples { margin:12px 0; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:13px; font-weight:700; }
+  .sev-高 { background:var(--high); color:#450a0a; } .sev-中 { background:var(--mid); color:#451a03; } .sev-低 { background:var(--low); color:#022c22; }
+  .cat { font-size:20px; font-weight:700; margin-right:10px; }
+  ul { margin:6px 0 12px; padding-left:20px; }
+  pre { background:#0b1220; border-radius:8px; padding:12px; overflow:auto; font-size:13px; }
+  .label { color:var(--muted); font-size:12px; letter-spacing:.08em; margin-top:12px; }
+  .history-item { border-top:1px solid #334155; padding:8px 0; font-size:14px; cursor:pointer; }
+  .note { color:var(--muted); font-size:12px; padding:0 24px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>例外ログ2026</h1>
+  <div class="tagline">2026年、現場メモが証跡になる。物流の例外メモを構造化データに変えます。</div>
+</header>
+<main>
+  <section class="panel">
+    <div class="label">現場メモ</div>
+    <textarea id="memo" placeholder="例: 14時便のトラックが高速の事故渋滞で40分遅れそう。荷主への連絡はまだ。冷蔵品あり。"></textarea>
+    <div class="samples" id="samples"></div>
+    <button id="run">構造化する</button>
+    <div class="label">記録履歴（このブラウザ内）</div>
+    <div id="history"></div>
+  </section>
+  <section class="panel">
+    <div class="label">構造化結果</div>
+    <div id="result"></div>
+    <div class="label">JSON</div>
+    <pre id="json">{}</pre>
+    <button class="secondary" id="copy">JSONをコピー</button>
+  </section>
+</main>
+<p class="note">構造化はローカル推論サーバー（model_server.py・127.0.0.1のみ）の学習モデルを使います。サーバーが落ちていたり壊れた出力のときは、下の画面にその旨を表示し、ルールベース仮実装にフォールバックします。推論サーバーへ送信するのは 127.0.0.1 / localhost 配信時（または file:// 起動時）だけで、それ以外の場所から開いたときは通信せずブラウザ内のルール処理で表示します。入力データはこのマシン外には送信されません。</p>
+<script>
+const SAMPLES = [
+  "14時便のトラックが高速の事故渋滞で40分遅れそう。荷主への連絡はまだ。冷蔵品あり。",
+  "入荷検品で段ボール3箱の角が潰れていた。中身は未確認。写真は撮った。",
+  "冷凍庫の温度が-12度まで上がっていた。通常は-20度以下。いつからか不明。",
+  "宛先住所の番地が欠けていて配達できなかった。不在票は入れていない。",
+  "荷待ちが1時間20分を超えた。バースが空かない。"
+];
+const RULES = [
+  { cat:"温度逸脱", kw:["温度","冷凍庫","冷蔵庫"], sev:"高",
+    actions:["対象商品を出荷停止にする","温度ロガーの履歴を確認する","品質担当の判定を受ける"], notify:["品質担当","倉庫責任者"] },
+  { cat:"輸送遅延", kw:["遅れ","渋滞","遅延"], sev:"高",
+    actions:["到着見込みを再計算する","荷主へ遅延と到着見込みを連絡する"], notify:["荷主","配車担当"] },
+  { cat:"荷待ち", kw:["荷待ち","バース","待機"], sev:"中",
+    actions:["荷待ち開始・終了時刻を記録する","荷主へバース状況を共有する"], notify:["荷主","倉庫責任者"] },
+  { cat:"貨物損傷", kw:["潰れ","破損","損傷","濡れ"], sev:"中",
+    actions:["写真と検品記録を紐付ける","中身の損傷を確認する","仕入先へ損傷報告を送る"], notify:["仕入先","倉庫責任者"] },
+  { cat:"住所不備", kw:["住所","番地","宛先"], sev:"中",
+    actions:["荷送人に正しい住所を確認する","荷物を保留棚へ移す","再配達日を調整する"], notify:["荷送人","配達担当"] },
+  { cat:"在庫差異", kw:["在庫","実物","棚卸"], sev:"中",
+    actions:["隣接ロケーションを再確認する","入出庫履歴を照合する"], notify:["在庫管理担当"] },
+  { cat:"不在・再配達", kw:["不在","再配達"], sev:"低",
+    actions:["不在票を入れる","再配達日時を調整する"], notify:["配達担当"] }
+];
+// ローカル推論サーバーのベースURL。相対URL（配信元）を使うのはループバックのみ。
+// それ以外のHTTP(S)ホスト（社内静的サイト等）ではメモを一切送信せずルール処理する。
+// file:// は従来どおり 127.0.0.1:8137 へ。null は「通信しない」を意味する。
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]", "::1"];
+const SERVER_BASE = !location.protocol.startsWith("http") ? "http://127.0.0.1:8137"
+  : LOOPBACK_HOSTS.includes(location.hostname) ? "" : null;
+
+// ルールベース仮実装（フォールバック用）。
+function ruleBasedStructure(memo) {
+  const rule = RULES.find(r => r.kw.some(k => memo.includes(k)))
+    || { cat:"その他", sev:"低", actions:["内容を確認して担当を決める"], notify:["倉庫責任者"] };
+  const facts = {};
+  const wait = memo.match(/(\d+)\s*時間\s*(\d+)?\s*分?/);
+  if (memo.includes("荷待ち") && wait) facts.wait_minutes = Number(wait[1])*60 + Number(wait[2]||0);
+  else { const m = memo.match(/(\d+)\s*分/); if (m) facts.minutes_mentioned = Number(m[1]); }
+  const temp = memo.match(/(-?\d+)\s*度/); if (temp) facts.temperature_celsius = Number(temp[1]);
+  const boxes = memo.match(/(\d+)\s*箱/); if (boxes) facts.boxes = Number(boxes[1]);
+  if (memo.includes("冷蔵")) facts.temperature_control = "冷蔵";
+  if (memo.includes("冷凍")) facts.temperature_control = "冷凍";
+  if (memo.includes("写真")) facts.photo_taken = true;
+  if (memo.includes("連絡はまだ") || memo.includes("未連絡")) facts.notified = false;
+  return { category: rule.cat, severity: rule.sev, facts, next_actions: rule.actions, notify: rule.notify };
+}
+
+// 学習モデル（model_server.py）を呼び、失敗時はルールベースへフォールバック。
+// 出典metaは結果ごとに添える（グローバルへ書かない）。nullなら通信せずルール処理。
+async function structureMemo(memo) {
+  if (SERVER_BASE === null) {
+    return { result: ruleBasedStructure(memo),
+      meta: { source: "rule", reason: "ループバック以外から配信されているため、メモは送信していません" } };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90000);
+  try {
+    const resp = await fetch(`${SERVER_BASE}/structure`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memo }), signal: controller.signal,
+    });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    return { result: data.result, meta: data.meta || { source: "model" } };
+  } catch (err) {
+    return { result: ruleBasedStructure(memo),
+      meta: { source: "fallback", reason: "サーバーに接続できませんでした（model_server.py は起動していますか？）" } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const $ = id => document.getElementById(id);
+// 可変テキストは必ず textContent で入れる（HTMLとして展開しない）ため要素生成を使う。
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+// 表示用世代番号: 実行・履歴選択・入力変更で更新し、応答は最新の世代のときだけ表示する。
+// 「荷待ち」→「遅延」の順に実行して応答が逆順でも、古い応答が現在の表示とJSONを上書きしない。
+// 履歴への保存は表示と分けており、世代が古くても結果自体は保存する。
+let renderGen = 0;
+function applyIfCurrent(gen, r, meta) {
+  if (gen === renderGen) show(r, meta);
+}
+$("memo").oninput = () => { renderGen++; };
+SAMPLES.forEach(s => {
+  const b = el("button", "secondary", s.slice(0, 18) + "…");
+  b.title = s;
+  b.onclick = () => { renderGen++; $("memo").value = s; };
+  $("samples").appendChild(b);
+});
+function renderHistory() {
+  const items = JSON.parse(localStorage.getItem("reigai2026") || "[]");
+  const box = $("history");
+  box.replaceChildren();
+  if (!items.length) {
+    box.appendChild(el("p", "", "まだ記録がありません。"));
+    box.firstChild.style.cssText = "color:var(--muted);font-size:14px";
+    return;
+  }
+  items.forEach((it, i) => {
+    const d = el("div", "history-item",
+      `${it.at}　${it.result.category}（${it.result.severity}）　${it.memo.slice(0, 30)}…`);
+    d.dataset.i = i;
+    d.onclick = () => { renderGen++; $("memo").value = it.memo; show(it.result, it.meta); };
+    box.appendChild(d);
+  });
+}
+function noticeLine(text, color) {
+  const d = el("div", "", text);
+  d.style.cssText = `color:${color};font-size:12px;margin-bottom:6px`;
+  return d;
+}
+function sourceNotice(m) {
+  const label = m.source === "model" ? "学習モデル"
+    : m.source === "repaired" ? "学習モデル（後処理で補正）"
+    : m.source === "fallback" ? "ルールベース仮実装（フォールバック）"
+    : m.source === "rule" ? "ルールベース" : "出典不明";
+  const frag = document.createDocumentFragment();
+  frag.appendChild(noticeLine(label + (m.elapsed_ms ? ` ・ ${m.elapsed_ms}ms` : ""), "var(--muted)"));
+  if (m.reason) frag.appendChild(noticeLine("⚠ " + m.reason, "var(--high)"));
+  if (m.category_known === false) frag.appendChild(noticeLine("⚠ category が定義外の値です（要確認）", "var(--mid)"));
+  return frag;
+}
+function factText(v) {
+  return (v !== null && typeof v === "object") ? JSON.stringify(v) : String(v);
+}
+function show(r, meta) {
+  const box = $("result");
+  box.replaceChildren();
+  box.appendChild(sourceNotice(meta || {}));
+  const head = el("div");
+  const sevs = ["高", "中", "低"];
+  head.appendChild(el("span", "cat", String(r.category ?? "")));
+  head.appendChild(el("span", "badge sev-" + (sevs.includes(r.severity) ? r.severity : "低"),
+    "重要度 " + String(r.severity ?? "")));
+  box.appendChild(head);
+  box.appendChild(el("div", "label", "抽出事実"));
+  const facts = (r.facts && typeof r.facts === "object" && !Array.isArray(r.facts)) ? r.facts : {};
+  const entries = Object.entries(facts);
+  const ulFacts = el("ul");
+  if (entries.length) {
+    entries.forEach(([k, v]) => ulFacts.appendChild(el("li", "", `${k}: ${factText(v)}`)));
+  } else {
+    ulFacts.appendChild(el("li", "", "なし"));
+  }
+  box.appendChild(ulFacts);
+  box.appendChild(el("div", "label", "次アクション"));
+  const ulActs = el("ul");
+  (Array.isArray(r.next_actions) ? r.next_actions : []).forEach(a => ulActs.appendChild(el("li", "", String(a))));
+  box.appendChild(ulActs);
+  box.appendChild(el("div", "label", "連絡先"));
+  const ulNotify = el("ul");
+  (Array.isArray(r.notify) ? r.notify : []).forEach(n => ulNotify.appendChild(el("li", "", String(n))));
+  box.appendChild(ulNotify);
+  $("json").textContent = JSON.stringify(r, null, 2);
+}
+$("run").onclick = async () => {
+  const memo = $("memo").value.trim();
+  if (!memo) return;
+  const gen = ++renderGen;
+  const { result, meta } = await structureMemo(memo);
+  applyIfCurrent(gen, result, meta);
+  const items = JSON.parse(localStorage.getItem("reigai2026") || "[]");
+  items.unshift({ at: new Date().toLocaleString("ja-JP"), memo, result, meta });
+  localStorage.setItem("reigai2026", JSON.stringify(items.slice(0, 50)));
+  renderHistory();
+};
+$("copy").onclick = () => navigator.clipboard.writeText($("json").textContent);
+$("result").appendChild(el("p", "", "メモを入れて「構造化する」を押してください。"));
+renderHistory();
+</script>
+</body>
+</html>
